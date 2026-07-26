@@ -30,6 +30,7 @@ from .data import dataset as D, tree
 from .decode import monotonic as M
 from .models.backbone import FrameClassifier
 from .models.temporal import BiGRUHead, pad_collate
+from .validate_testset import validate_video
 
 
 def _device():
@@ -63,10 +64,11 @@ def _train_temporal_model(train, val, args, dev, verbose=True):
     stopping. Returns dict: best {macro_f1, epoch, state, pairs}, history, in_dim."""
     weights = torch.tensor(D.class_weights(train))
     mask = tree.ANATOMICAL_MASK
+    has_val = len(val) > 0                        # no val -> train all, fixed epochs
     tr_ds = D.VideoDataset(train, feature_dir=args.features)
-    va_ds = D.VideoDataset(val, feature_dir=args.features)
     tr_ld = DataLoader(tr_ds, batch_size=args.batch, shuffle=True, collate_fn=pad_collate)
-    va_ld = DataLoader(va_ds, batch_size=1, collate_fn=pad_collate)
+    va_ld = (DataLoader(D.VideoDataset(val, feature_dir=args.features),
+                        batch_size=1, collate_fn=pad_collate) if has_val else None)
 
     in_dim = tr_ds[0][0].shape[1]
     model = BiGRUHead(in_dim, tree.NUM_CLASSES, hidden=args.hidden,
@@ -88,7 +90,7 @@ def _train_temporal_model(train, val, args, dev, verbose=True):
             tot += loss.item() * feats.size(0)
         rec = {"epoch": ep, "train_loss": tot / len(tr_ds)}
 
-        if ep % args.eval_every == 0 or ep == args.epochs:
+        if has_val and (ep % args.eval_every == 0 or ep == args.epochs):
             tag = f"epoch {ep} (train_loss {rec['train_loss']:.4f})" if verbose else ""
             raw_m, dec_m, dec_pairs = _evaluate(model, va_ld, mask, dev,
                                                 args.switch_penalty, tag=tag)
@@ -111,27 +113,76 @@ def _train_temporal_model(train, val, args, dev, verbose=True):
                               f"(no val gain for {args.patience} evals)")
                     break
         history.append(rec)
+    if not has_val:                              # keep the final model (no selection)
+        best = {"macro_f1": None, "epoch": args.epochs, "metrics": None, "pairs": None,
+                "state": {k: v.detach().cpu().clone()
+                          for k, v in model.state_dict().items()}}
     return best, history, in_dim
+
+
+def _clean_index(root, split_dir):
+    """build_index (auto-skips unlabeled videos), then drop any video the
+    validator flags (partial labels, csv/json mismatch, invalid path)."""
+    metas = D.build_index(root, split_dir)
+    clean, excluded = [], []
+    for m in metas:
+        (excluded if validate_video(m.dir) else clean).append(m)
+    if excluded:
+        print(f"  excluded {len(excluded)} flagged test video(s): "
+              f"{[m.key for m in excluded]}")
+    return clean
+
+
+def _eval_on_set(state, in_dim, metas, features_dir, args, dev, tag):
+    """Load a model from `state` and evaluate it on `metas` (with cached features)."""
+    model = BiGRUHead(in_dim, tree.NUM_CLASSES, hidden=args.hidden,
+                      layers=args.layers, dropout=args.dropout).to(dev)
+    model.load_state_dict(state)
+    ld = DataLoader(D.VideoDataset(metas, feature_dir=features_dir),
+                    batch_size=1, collate_fn=pad_collate)
+    _, dec_m, dec_pairs = _evaluate(model, ld, tree.ANATOMICAL_MASK, dev,
+                                    args.switch_penalty, tag=tag)
+    try:
+        print(E.error_locality_report(dec_pairs))
+        print(E.confusion_report(dec_pairs))
+        E.save_confusion_png(dec_pairs, args.confusion_png)
+    except Exception as e:
+        print("analysis skipped:", e)
+    return dec_m
 
 
 # --------------------------------------------------------------------------- #
 def run_temporal(args):
     dev = _device()
     metas = D.build_index(args.root, args.split_dir)
+    if args.exclude_patients:
+        metas = [m for m in metas if m.patient not in set(args.exclude_patients)]
+        print(f"excluded training patients {args.exclude_patients}")
     train, val = D.patient_split(metas, val_patients=args.val_patients, seed=args.seed)
-    print(f"train {len(train)} vids / val {len(val)} vids | device {dev}")
+    print(f"train {len(train)} vids / val {len(val)} vids "
+          f"({len(D.patients_of(train))} train patients) | device {dev}")
 
     best, history, in_dim = _train_temporal_model(train, val, args, dev)
     with open(args.log, "w") as f:
         json.dump(history, f, indent=2)
     print(f"\nwrote log -> {args.log}")
-    print(f"BEST val macro-F1 (decoder) = {best['macro_f1']:.4f} at epoch {best['epoch']}")
+    if best["macro_f1"] is not None:
+        print(f"BEST val macro-F1 (decoder) = {best['macro_f1']:.4f} at epoch {best['epoch']}")
+    else:
+        print(f"trained {args.epochs} epochs on all patients (no val / no early stopping)")
 
-    # Save the model FIRST — a later analysis error must never discard it.
     if args.save and best["state"]:
         torch.save({"state_dict": best["state"], "in_dim": in_dim}, args.save)
-        print(f"saved BEST checkpoint (epoch {best['epoch']}) -> {args.save}")
-    if best["pairs"]:
+        print(f"saved checkpoint (epoch {best['epoch']}) -> {args.save}")
+
+    # Final evaluation on a held-out test split, if requested.
+    if args.test_split_dir and args.test_features:
+        test_metas = _clean_index(args.test_root or args.root, args.test_split_dir)
+        print(f"\n=== FINAL TEST EVALUATION on {args.test_split_dir}: "
+              f"{len(test_metas)} clean videos, {len(D.patients_of(test_metas))} patients ===")
+        _eval_on_set(best["state"], in_dim, test_metas, args.test_features, args,
+                     dev, tag="TEST SET")
+    elif best["pairs"]:                          # otherwise analyze the val set
         try:
             print(E.error_locality_report(best["pairs"]))
             print(E.confusion_report(best["pairs"]))
@@ -246,8 +297,18 @@ def build_argparser():
             p.add_argument("--patience", type=int, default=4,
                            help="stop after this many evals with no val gain (0=off)")
         if name == "temporal":
-            p.add_argument("--val_patients", nargs="+", default=["509", "679"])
+            p.add_argument("--val_patients", nargs="*", default=["509", "679"],
+                           help="held-out val patients; pass with no args to train "
+                                "on all patients (fixed epochs, no early stopping)")
+            p.add_argument("--exclude_patients", nargs="*", default=[],
+                           help="patients to drop from training entirely (e.g. 509)")
             p.add_argument("--log", default="train_log.json")
+            p.add_argument("--test_split_dir", default=None,
+                           help="if set (e.g. Test), evaluate the trained model on it")
+            p.add_argument("--test_features", default=None,
+                           help="cached features dir for the test split")
+            p.add_argument("--test_root", default=None,
+                           help="dataset root for the test split (default: --root)")
         elif name == "cv":
             p.add_argument("--n_val", type=int, default=1,
                            help="patients held out per fold (1 = leave-one-out)")

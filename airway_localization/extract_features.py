@@ -29,11 +29,13 @@ def main():
                     help="local dinov2 repo clone (for offline/air-gapped servers)")
     ap.add_argument("--weights", default=None,
                     help="local dinov2_<name>_pretrain.pth (for offline load)")
+    ap.add_argument("--hf_model", default=None,
+                    help="local HuggingFace model folder for DINOv3 (e.g. dinov3-vitb16)")
     args = ap.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"device: {device}")
-    model, dim = build_backbone(args.backbone, args.repo_dir, args.weights)
+    model, dim = build_backbone(args.backbone, args.repo_dir, args.weights, args.hf_model)
     model.eval().to(device)
 
     metas = D.build_index(args.root, args.split_dir)
