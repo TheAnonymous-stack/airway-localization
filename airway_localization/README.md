@@ -5,7 +5,6 @@ an endoscopic video into one of **26 airway locations**, exploiting the fact tha
 video is a **monotonic descent** through the airway tree (trachea → main → lobe →
 segment). Pipeline: `DINOv2 backbone → bidirectional temporal head → monotonic decoder`.
 
-See `../.claude/plans/i-want-you-to-fuzzy-volcano.md` for the full plan/rationale.
 
 ## Layout
 ```
